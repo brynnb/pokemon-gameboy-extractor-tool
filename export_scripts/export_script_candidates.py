@@ -35,6 +35,25 @@ from config import (
 from runtime_profiles import apply_candidate_profile, apply_diagnostic_profile
 from map_references import CanonicalMapResolver, load_map_header_constants
 from text_tokens import normalize_game_text_tokens
+from script_candidates.asm_parser import (
+    append_text_macro_page,
+    camel_to_upper_snake,
+    dedupe_dicts,
+    detect_block_kind,
+    extract_label_blocks,
+    extract_object_refs,
+    extract_text_labels,
+    normalize_text,
+    parse_coord_array,
+    parse_db_constants_array,
+    parse_dw_const_map,
+    parse_local_dbmapcoords,
+    parse_text_pointer_entries,
+    parse_text_pointer_map,
+    strip_comment,
+    unique_sorted,
+)
+from script_candidates.runtime_diagnostics import classify_special_text_asm_runtime
 
 OBJECTS_DIR = MAP_OBJECTS_DIR
 OUTPUT_PATH = SCRIPT_EVENT_CANDIDATES_PATH
@@ -618,7 +637,7 @@ def extract_features(label, raw_asm):
     object_refs = extract_object_refs(clean_lines)
 
     battle_refs = []
-    if re.search(r"\b(?:InitTrainerBattle|StartTrainerBattle|TalkToTrainer|trainer\s+)", clean):
+    if re.search(r"\b(?:InitTrainerBattle|StartTrainerBattle|\w*TalkToTrainer|trainer\s+)", clean):
         battle_refs.append({"type": "trainer"})
     if re.search(r"\b(?:InitWildBattle|StartWildBattle)\b", clean):
         battle_refs.append({"type": "wild"})
@@ -832,6 +851,22 @@ def text_asm_text_pointer_diagnostics(generated_labels):
                 )
                 continue
 
+            special = classify_special_text_asm_runtime(map_name, label, block["raw"])
+            if special is not None:
+                special_reason, special_notes = special
+                details["source"]["coveredLabels"] = [label]
+                details["source"]["notes"] = special_notes
+                diagnostics.append(
+                    {
+                        "mapName": map_name,
+                        "scriptLabel": label,
+                        "status": "covered",
+                        "reason": special_reason,
+                        "details": details,
+                    }
+                )
+                continue
+
             reason = "text_asm_no_text_refs"
             if len(text_refs) > 1:
                 reason = "text_asm_multi_text_branch"
@@ -869,7 +904,7 @@ def is_standard_trainer_runtime_block(block):
 
     clean = "\n".join(strip_comment(line) for line in block["rawAsm"].splitlines())
     return bool(
-        re.search(r"\bld\s+hl,\s+\w+TrainerHeader\d+\s*\n\s*call\s+TalkToTrainer\b", clean)
+        re.search(r"\bld\s+hl,\s+\w+TrainerHeader\d+\s*\n\s*(?:call\s+TalkToTrainer|jr\s+\w+TalkToTrainer)\b", clean)
         or re.search(r"^\w+TalkToTrainer:\s*\n\s*call\s+TalkToTrainer\s*\n\s*jp\s+TextScriptEnd\s*$", clean)
         or re.search(r"\btrainer\s+EVENT_\w+,\s*\d+\s*,\s*\w+\s*,\s*\w+\s*,\s*\w+\b", clean)
     )

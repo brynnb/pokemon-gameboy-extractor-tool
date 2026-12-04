@@ -31,6 +31,7 @@ from config import (
     SCRIPT_EVENT_OBJECT_VISIBILITY_PATH,
     SCRIPT_EVENT_TILE_OVERRIDES_PATH,
     SCRIPT_EVENT_TRADES_PATH,
+    TERRAIN_ROLES_PATH,
     TILE_IMAGE_OUTPUT_DIR,
     VIEWER_ASSET_DIR,
     VIEWER_DATA_DIR,
@@ -62,6 +63,7 @@ SCRIPTS = [
     "export_graphics.py",
     # Release/provenance metadata must see every DB-producing exporter.
     "export_release_metadata.py",
+    "export_terrain_roles.py",
     "export_viewer_data.py",
 ]
 
@@ -82,6 +84,7 @@ OUTPUTS = [
     ),
     ("POKEMON_EXTRACTOR_AUDIO_MANIFEST", AUDIO_MANIFEST_PATH, False),
     ("POKEMON_EXTRACTOR_GRAPHICS_DIR", GRAPHICS_OUTPUT_DIR, True),
+    ("POKEMON_EXTRACTOR_TERRAIN_ROLES", TERRAIN_ROLES_PATH, False),
     ("POKEMON_EXTRACTOR_TILE_IMAGE_DIR", TILE_IMAGE_OUTPUT_DIR, True),
     ("POKEMON_EXTRACTOR_VIEWER_DATA_DIR", VIEWER_DATA_DIR, True),
     ("POKEMON_EXTRACTOR_VIEWER_ASSET_DIR", VIEWER_ASSET_DIR, True),

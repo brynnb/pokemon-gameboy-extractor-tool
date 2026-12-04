@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -462,6 +463,92 @@ def tool_version(command):
     return (result.stdout or result.stderr).splitlines()[0].strip()
 
 
+def build_render_profile(
+    sample_rate,
+    *,
+    distribution_sample_rate=DEFAULT_DISTRIBUTION_SAMPLE_RATE,
+    distribution_channels=DEFAULT_DISTRIBUTION_CHANNELS,
+    vorbis_quality=DEFAULT_VORBIS_QUALITY,
+):
+    return {
+        "master": {"sampleRate": sample_rate, "channels": 2, "codec": "flac"},
+        "distribution": {
+            "sampleRate": distribution_sample_rate,
+            "channels": distribution_channels,
+            "codec": "ogg-vorbis",
+            "quality": vorbis_quality,
+        },
+    }
+
+
+def asset_input_fingerprint(
+    asset,
+    *,
+    source_manifest_sha,
+    render_profile,
+    seconds,
+    fade,
+):
+    payload = {
+        "assetKey": asset["assetKey"],
+        "constant": asset.get("constant"),
+        "renderKind": asset.get("renderKind"),
+        "audioId": asset.get("audioId"),
+        "frequencyModifier": asset.get("frequencyModifier", 0),
+        "tempoModifier": asset.get("tempoModifier", 0),
+        "loop": bool(asset.get("loop", False)),
+        "path": asset.get("path"),
+        "masterPath": asset.get("masterPath"),
+        "sourceManifestSha256": source_manifest_sha,
+        "renderProfile": render_profile,
+        "seconds": seconds,
+        "fade": fade,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def load_reusable_artifacts(stage_dir, source_manifest_sha, render_profile):
+    manifest_path = Path(stage_dir) / RENDER_MANIFEST_NAME
+    if not manifest_path.is_file():
+        return {}
+    try:
+        previous = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if (
+        previous.get("schemaVersion") != RENDER_MANIFEST_SCHEMA_VERSION
+        or previous.get("sourceManifestSha256") != source_manifest_sha
+        or previous.get("renderProfile") != render_profile
+    ):
+        return {}
+    return {
+        row["assetKey"]: row
+        for row in previous.get("artifacts", [])
+        if isinstance(row, dict) and row.get("assetKey")
+    }
+
+
+def can_reuse_cached_artifact(artifact, stage_dir, expected_input_sha):
+    if not artifact or artifact.get("inputSha256") != expected_input_sha:
+        return False
+    stage_root = Path(stage_dir).resolve()
+    for role in ("master", "distribution"):
+        encoded = artifact.get(role)
+        if not isinstance(encoded, dict) or not encoded.get("path"):
+            return False
+        file_path = output_path(stage_root, encoded["path"])
+        try:
+            file_path.resolve(strict=True).relative_to(stage_root)
+        except (FileNotFoundError, ValueError):
+            return False
+        if not file_path.is_file() or file_path.stat().st_size != encoded.get("sizeBytes"):
+            return False
+        if sha256_file(file_path) != encoded.get("sha256"):
+            return False
+    return True
+
+
 def write_render_manifest(
     stage_dir,
     source_manifest,
@@ -477,15 +564,12 @@ def write_render_manifest(
     if path.exists():
         previous = json.loads(path.read_text(encoding="utf-8"))
     source_hash = sha256_file(source_manifest)
-    render_profile = {
-        "master": {"sampleRate": sample_rate, "channels": 2, "codec": "flac"},
-        "distribution": {
-            "sampleRate": distribution_sample_rate,
-            "channels": distribution_channels,
-            "codec": "ogg-vorbis",
-            "quality": vorbis_quality,
-        },
-    }
+    render_profile = build_render_profile(
+        sample_rate,
+        distribution_sample_rate=distribution_sample_rate,
+        distribution_channels=distribution_channels,
+        vorbis_quality=vorbis_quality,
+    )
     if (
         previous.get("sourceManifestSha256") != source_hash
         or previous.get("renderProfile") != render_profile
@@ -649,6 +733,18 @@ def main():
     )
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=min(os.cpu_count() or 1, 8),
+        help="Parallel worker count for audio rendering (default: up to 8 CPU cores).",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-render all selected assets instead of reusing unchanged cached outputs.",
+    )
+    parser.add_argument(
         "--strict-emulator-warnings",
         action="store_true",
         help="Fail if gbsplay reports any otherwise non-fatal emulator warning.",
@@ -678,6 +774,10 @@ def main():
         print("Sample rate and render durations must be positive.", file=sys.stderr)
         return 1
 
+    if args.jobs <= 0:
+        print("Worker count --jobs must be positive.", file=sys.stderr)
+        return 1
+
     kinds = set(args.kind or ["music"])
     if "all" in kinds:
         kinds = {"music", "sfx", "base-cries", "cries", "moves"}
@@ -699,42 +799,85 @@ def main():
     if final_dir.exists():
         shutil.copytree(final_dir, stage_dir, dirs_exist_ok=True)
 
+    source_manifest_sha = sha256_file(args.manifest)
+    render_profile = build_render_profile(
+        args.sample_rate,
+        distribution_sample_rate=args.distribution_sample_rate,
+        distribution_channels=args.distribution_channels,
+        vorbis_quality=args.vorbis_quality,
+    )
+    reusable_by_key = (
+        {}
+        if args.force
+        else load_reusable_artifacts(stage_dir, source_manifest_sha, render_profile)
+    )
+
+    def render_one(task):
+        asset, seconds, fade, input_sha = task
+        if args.build_gbs:
+            metadata = render_rom_asset(
+                asset,
+                stage_dir,
+                seconds,
+                fade,
+                args.sample_rate,
+                args.manifest,
+                distribution_sample_rate=args.distribution_sample_rate,
+                distribution_channels=args.distribution_channels,
+                vorbis_quality=args.vorbis_quality,
+                strict_warnings=args.strict_emulator_warnings,
+            )
+        else:
+            metadata = render_gbs_asset(
+                args.gbs,
+                asset,
+                stage_dir,
+                seconds,
+                fade,
+                args.sample_rate,
+                distribution_sample_rate=args.distribution_sample_rate,
+                distribution_channels=args.distribution_channels,
+                vorbis_quality=args.vorbis_quality,
+                strict_warnings=args.strict_emulator_warnings,
+            )
+        metadata["inputSha256"] = input_sha
+        return metadata
+
     artifacts = []
+    reused_count = 0
+    render_tasks = []
     try:
         for asset in assets:
             seconds = args.music_seconds if asset["renderKind"] == "music" else args.effect_seconds
             fade = 0 if asset.get("loop", False) else args.fade
-            if args.build_gbs:
-                metadata = render_rom_asset(
-                    asset,
-                    stage_dir,
-                    seconds,
-                    fade,
-                    args.sample_rate,
-                    args.manifest,
-                    distribution_sample_rate=args.distribution_sample_rate,
-                    distribution_channels=args.distribution_channels,
-                    vorbis_quality=args.vorbis_quality,
-                    strict_warnings=args.strict_emulator_warnings,
-                )
+            input_sha = asset_input_fingerprint(
+                asset,
+                source_manifest_sha=source_manifest_sha,
+                render_profile=render_profile,
+                seconds=seconds,
+                fade=fade,
+            )
+            cached = reusable_by_key.get(asset["assetKey"])
+            if can_reuse_cached_artifact(cached, stage_dir, input_sha):
+                artifacts.append(cached)
+                reused_count += 1
             else:
-                metadata = render_gbs_asset(
-                    args.gbs,
-                    asset,
-                    stage_dir,
-                    seconds,
-                    fade,
-                    args.sample_rate,
-                    distribution_sample_rate=args.distribution_sample_rate,
-                    distribution_channels=args.distribution_channels,
-                    vorbis_quality=args.vorbis_quality,
-                    strict_warnings=args.strict_emulator_warnings,
-                )
+                render_tasks.append((asset, seconds, fade, input_sha))
+
+        workers = max(1, min(args.jobs, len(render_tasks) or 1))
+        if workers == 1:
+            rendered_list = [render_one(task) for task in render_tasks]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                rendered_list = list(pool.map(render_one, render_tasks))
+
+        for metadata in rendered_list:
             artifacts.append(metadata)
             print(
-                f"{asset['assetKey']} -> {metadata['master']['path']} + "
+                f"{metadata['assetKey']} -> {metadata['master']['path']} + "
                 f"{metadata['distribution']['path']}"
             )
+        artifacts.sort(key=lambda row: row["assetKey"])
 
         write_render_manifest(
             stage_dir,
@@ -762,7 +905,10 @@ def main():
         if stage_dir.exists():
             shutil.rmtree(stage_dir)
 
-    print(f"Rendered {len(artifacts)} audio asset(s) atomically to {final_dir}.")
+    print(
+        f"Rendered {len(render_tasks)} and reused {reused_count} audio asset(s) "
+        f"({len(artifacts)} total) atomically to {final_dir}."
+    )
     return 0
 
 

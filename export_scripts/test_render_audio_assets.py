@@ -160,6 +160,66 @@ class AudioRendererTest(unittest.TestCase):
                 modified["master"]["sha256"], source_modifier["master"]["sha256"]
             )
 
+    def test_asset_input_fingerprint_and_incremental_reuse_validation(self):
+        from render_audio_assets import (
+            asset_input_fingerprint,
+            build_render_profile,
+            can_reuse_cached_artifact,
+            sha256_file,
+        )
+
+        profile = build_render_profile(48000)
+        asset = {
+            "assetKey": "music:MUSIC_PALLET_TOWN",
+            "constant": "MUSIC_PALLET_TOWN",
+            "renderKind": "music",
+            "audioId": 1,
+            "loop": True,
+            "path": "/sound/pokemon/music/pallet_town.ogg",
+            "masterPath": "/sound/pokemon/music/pallet_town.flac",
+        }
+        fp1 = asset_input_fingerprint(
+            asset,
+            source_manifest_sha="a" * 64,
+            render_profile=profile,
+            seconds=120,
+            fade=0,
+        )
+        fp2 = asset_input_fingerprint(
+            asset,
+            source_manifest_sha="b" * 64,
+            render_profile=profile,
+            seconds=120,
+            fade=0,
+        )
+        self.assertNotEqual(fp1, fp2)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            master = root / "sound/pokemon/music/pallet_town.flac"
+            dist = root / "sound/pokemon/music/pallet_town.ogg"
+            master.parent.mkdir(parents=True, exist_ok=True)
+            master.write_bytes(b"flac-bytes")
+            dist.write_bytes(b"ogg-bytes")
+            artifact = {
+                "assetKey": asset["assetKey"],
+                "inputSha256": fp1,
+                "master": {
+                    "path": asset["masterPath"],
+                    "sizeBytes": master.stat().st_size,
+                    "sha256": sha256_file(master),
+                },
+                "distribution": {
+                    "path": asset["path"],
+                    "sizeBytes": dist.stat().st_size,
+                    "sha256": sha256_file(dist),
+                },
+            }
+            self.assertTrue(can_reuse_cached_artifact(artifact, root, fp1))
+            self.assertFalse(can_reuse_cached_artifact(artifact, root, fp2))
+            dist.write_bytes(b"tampered!!")
+            self.assertFalse(can_reuse_cached_artifact(artifact, root, fp1))
+
 
 if __name__ == "__main__":
     unittest.main()

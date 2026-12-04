@@ -140,6 +140,10 @@ AUDIO_OUTPUT_DIR = configured_path(
     "POKEMON_EXTRACTOR_AUDIO_DIR",
     PROJECT_ROOT / "build" / "audio",
 )
+TERRAIN_ROLES_PATH = configured_path(
+    "POKEMON_EXTRACTOR_TERRAIN_ROLES",
+    PROJECT_ROOT / "build" / "terrain-roles.json",
+)
 
 # Some Red/Blue tilesets share blockset/graphics data under a different ID.
 TILESET_BLOCKSET_ALIASES = {
